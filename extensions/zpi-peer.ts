@@ -1,8 +1,6 @@
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
-import { fileURLToPath } from "node:url";
 import { Type } from "typebox";
 import { getAgentDir, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -22,17 +20,11 @@ const REVIVE_TIMEOUT_MS = 25_000;
 const SPAWN_BOOT_TIMEOUT_MS = 20_000;
 const LIST_PAGE_SIZE = 15;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
-interface PeerRecord {
-	/** Absolute role-file path — a record exists only for sessions WITH a role. */
-	appendPrompt: string;
-}
-
 interface SessionRecord {
 	sessionId: string;
 	name: string | null;
 	cwd: string;
 	startedAt: number;
-	peer?: PeerRecord;
 	/** Sessions it spawned or exchanged letters with (both directions); ghost ids filtered out. */
 	contactIds: string[];
 }
@@ -148,74 +140,10 @@ async function waitForBoot(
 	return false;
 }
 
+// Identity is the session file itself; the registry only remembers who talked to whom.
 const registryDir = () => path.join(getAgentDir(), "peer", "registry");
 
-const peerRolesDir = () => path.join(getAgentDir(), "peer");
-const BUNDLED_ROLES = ["AGENTS.investigator.md", "AGENTS.strategist.md", "AGENTS.auditor.md"];
-const RETIRED_ROLES = ["AGENTS.scout.md", "AGENTS.researcher.md", "AGENTS.critic.md"];
-
-/** Mirror the bundled role files (which sit next to the extension's parent directory) directly
- * into <agentDir>/peer. An edited or older copy is kept as `<name>.backup` before the bundled
- * version is written, so every start reconciles the roles — each role independently: a missing
- * source file skips only that role. Retired role files are moved aside the same way — a stale
- * role must not linger as a usable role. */
-function syncRoles(): void {
-	try {
-		const dir = peerRolesDir();
-		fs.mkdirSync(dir, { recursive: true });
-		for (const name of RETIRED_ROLES) {
-			const stale = path.join(dir, name);
-			if (fs.existsSync(stale)) fs.renameSync(stale, `${stale}.backup`);
-		}
-		for (const name of BUNDLED_ROLES) {
-			try {
-				const src = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", name);
-				const dst = path.join(dir, name);
-				const bundled = fs.readFileSync(src);
-				if (fs.existsSync(dst)) {
-					if (fs.readFileSync(dst).equals(bundled)) continue;
-					fs.renameSync(dst, `${dst}.backup`);
-				}
-				fs.copyFileSync(src, dst);
-			} catch {} // one role's missing file must not block the other two
-		}
-	} catch {}
-}
-
-/** Expand a leading ~/ — fs.* and pi's prompt resolution do not. */
-function expandPath(p: string): string {
-	if (p === "~") return os.homedir();
-	if (p.startsWith("~/")) return path.join(os.homedir(), p.slice(2));
-	return p;
-}
-
-// Peer role identity lives ONLY here, never in session files — a fork cannot pollute it by
-// file copying, and no scan can miss it. A record exists only for sessions WITH a role;
-// plain peers carry no role.json at all.
 const sessionDir = (sid: string) => path.join(registryDir(), sid);
-const roleFile = (sid: string) => path.join(sessionDir(sid), "role.json");
-
-function writePeerRecord(sid: string, rec: PeerRecord): void {
-	fs.mkdirSync(sessionDir(sid), { recursive: true });
-	const tmp = `${roleFile(sid)}.tmp`;
-	fs.writeFileSync(tmp, JSON.stringify({ appendPrompt: expandPath(rec.appendPrompt) }));
-	fs.renameSync(tmp, roleFile(sid)); // tmp+rename: readers never see a half-written record
-}
-
-// Role records are write-once (the role path never changes), so this cache (negatives included) never goes stale.
-const recordCache = new Map<string, PeerRecord | null>();
-
-function readPeerRecord(sid: string): PeerRecord | null {
-	const hit = recordCache.get(sid);
-	if (hit !== undefined) return hit;
-	let rec: PeerRecord | null = null;
-	try {
-		const raw = JSON.parse(fs.readFileSync(roleFile(sid), "utf-8"));
-		if (raw && typeof raw.appendPrompt === "string") rec = { appendPrompt: raw.appendPrompt };
-	} catch {}
-	recordCache.set(sid, rec);
-	return rec;
-}
 
 const contactsFile = (sid: string) => path.join(sessionDir(sid), "contacts.txt");
 
@@ -244,12 +172,11 @@ function readContacts(sid: string): string[] {
 }
 
 // Removes the whole session folder: spawn-failure paths call this before any contact exists,
-// so the folder holds at most role.json — a sid that never booted never lingers.
+// so the folder holds at most contacts.txt — a sid that never booted never lingers.
 function deletePeerRecord(sid: string): void {
 	try {
 		fs.rmSync(sessionDir(sid), { recursive: true, force: true });
 	} catch {}
-	recordCache.delete(sid);
 }
 
 /** Sessions on disk joined with the registry — a pure disk read, no tmux. pi's listAll() parser
@@ -268,11 +195,7 @@ async function scanAllSessions(pi: ExtensionAPI): Promise<SessionRecord[]> {
 		};
 	});
 	const known = new Set(records.map((r) => r.sessionId));
-	for (const r of records) {
-		const rec = readPeerRecord(r.sessionId);
-		if (rec) r.peer = rec;
-		r.contactIds = readContacts(r.sessionId).filter((id) => known.has(id));
-	}
+	for (const r of records) r.contactIds = readContacts(r.sessionId).filter((id) => known.has(id));
 	records.sort((a, b) => b.startedAt - a.startedAt);
 	return records;
 }
@@ -327,7 +250,7 @@ function errResult(code: string, detail: string, extra?: Record<string, unknown>
 }
 
 // Letters: <agentDir>/peer/letters/<recipientSid>/pending-<hex>.md — one file per letter,
-// no lock, no ordering. The recipient's poll injects only the summary + file path (merged into
+// no lock, no ordering. The recipient's poll injects only the headline + file path (merged into
 // one message) and delivers by REMOVING the pending- prefix after issuing the notice — a
 // one-way valve: the prefix is only ever removed, never re-added; a new letter carries a
 // fresh name. pending- is the retry state: a letter still carrying it is re-considered on
@@ -340,23 +263,23 @@ const boxDir = (sid: string) => path.join(getAgentDir(), "peer", "letters", sid)
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 
 function formatNotice(file: string, text: string): string {
-	// frontmatter (from + summary) as written by post()
+	// frontmatter (from + headline) as written by post()
 	const header = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
 	const pick = (key: string) => new RegExp(`^${key}:[ \\t]*(.*)$`, "m").exec(header)?.[1]?.trim() || null;
 	return [
 		`New letter received.`,
 		`From: ${pick("from") ?? "unknown sender"}`,
-		`Summary: ${pick("summary") ?? "(no summary header)"}`,
+		`Headline: ${pick("headline") ?? "(no headline header)"}`,
 		`Full letter file: "${file}" — read it yourself with the read tool, delete the letter file (rm) after reading so letters won't pile up.`,
 	].join("\n");
 }
 
 /** Unique names mean writers never coordinate; tmp+rename means readers never see a half-write. */
-async function post(sid: string, message: string, header: { from: string; summary: string }): Promise<string> {
+async function post(sid: string, message: string, header: { from: string; headline: string }): Promise<string> {
 	const dir = boxDir(sid);
 	fs.mkdirSync(dir, { recursive: true });
 	const file = path.join(dir, `${PENDING}${randomBytes(8).toString("hex")}.md`);
-	const text = `---\nfrom: ${oneLine(header.from)}\nsummary: ${oneLine(header.summary)}\n---\n\n${message}\n`;
+	const text = `---\nfrom: ${oneLine(header.from)}\nheadline: ${oneLine(header.headline)}\n---\n\n${message}\n`;
 	const tmp = `${file}.tmp`;
 	fs.writeFileSync(tmp, text);
 	fs.renameSync(tmp, file);
@@ -440,7 +363,7 @@ function startInboxLoop(pi: ExtensionAPI, sid: string, isIdle: () => boolean): (
 	const timer = setInterval(tick, POLL_MS);
 	timer.unref?.();
 	// Deferred: a synchronous tick would deliver letters from inside the session_start
-	// dispatch — the first turn could start before the role hook has run.
+	// dispatch — the first turn could start before the pane label is written.
 	setTimeout(() => tick(), POLL_MS);
 
 	return () => {
@@ -478,32 +401,8 @@ async function revivePeer(pi: ExtensionAPI, sid: string, cwd: string, signal?: A
 }
 
 export default function piPeer(pi: ExtensionAPI) {
-	syncRoles();
-	const roleDir = peerRolesDir();
-	const ROLE_HINT = `Standard roles live in ${roleDir}: AGENTS.investigator.md (find out what is true, in the codebase or outside it), AGENTS.strategist.md (make the call: options, trade-offs, a committed recommendation and what would flip it), AGENTS.auditor.md (verify by reproducing, audit the path taken, then criticize — pours cold water on warm consensus).`;
-
-	// On a revive the role must be resolved before any pending letter can start a turn —
-	// session_start does both, in that order.
-
-	// Role file of the current session, null for plain sessions; records store absolute paths.
-	let roleSid: string | null = null;
-	let appendPromptPath: string | null = null;
-	const loadOwnRole = (sid: string) => {
-		roleSid = sid;
-		appendPromptPath = readPeerRecord(sid)?.appendPrompt ?? null;
-	};
-
-	// A fork keeps the branched session's role; an existing record (the spawner's write) is never overwritten.
-	const inheritRoleFromFork = (event: { reason?: string; previousSessionFile?: string }, ownSid: string) => {
-		if (event.reason !== "fork" || !event.previousSessionFile) return;
-		const file = path.basename(event.previousSessionFile);
-		const srcSid = file.endsWith(".jsonl") ? file.slice(0, -".jsonl".length).split("_").pop() : undefined;
-		if (!srcSid || fs.existsSync(roleFile(ownSid))) return;
-		const src = readPeerRecord(srcSid);
-		if (!src) return;
-		writePeerRecord(ownSid, { appendPrompt: src.appendPrompt }); // role only — contacts are never inherited
-		recordCache.delete(ownSid); // a lookup may already have cached "no record" for this sid
-	};
+	// Only the pane label needs the current session id here (a session is named by itself, not by a spawner).
+	let ownSid: string | null = null;
 
 	let stopLoop: (() => void) | null = null;
 
@@ -534,7 +433,7 @@ export default function piPeer(pi: ExtensionAPI) {
 		if (!labeling) return;
 		const pane = process.env.TMUX_PANE;
 		if (!pane) return;
-		const name = pi.getSessionName()?.trim() || roleSid || "";
+		const name = pi.getSessionName()?.trim() || ownSid || "";
 		if (!name) return;
 		const label = `${prefix}${truncateName(name)}`;
 		if (label === lastWrittenLabel) return;
@@ -572,10 +471,9 @@ export default function piPeer(pi: ExtensionAPI) {
 		}
 	};
 
-	pi.on("session_start", async (event, ctx) => {
+	pi.on("session_start", async (_event, ctx) => {
 		const sid = ctx.sessionManager.getSessionId();
-		inheritRoleFromFork(event, sid);
-		loadOwnRole(sid);
+		ownSid = sid;
 		compactionActive = false;
 		runActive = false;
 		blockedActive = false;
@@ -628,56 +526,28 @@ export default function piPeer(pi: ExtensionAPI) {
 		await refreshLabel();
 	});
 
-	// pi persists no system prompt (--append-system-prompt vanishes on resume), so the role is
-	// re-applied EVERY turn from the file the registry points at. Identity follows the SESSION,
-	// not the process: /new inside a peer's pane runs plain; a fork inherits the branched
-	// session's role. Idempotent: skips when already present.
-	// The event is a union on event.messageType — "user" runs (prompts,
-	// sendUserMessage) carry prompt/images, "custom" runs (sendMessage with triggerTurn)
-	// carry the starting message. The role deliberately applies to BOTH kinds: any turn the
-	// peer runs carries its stance. The forced system prompt now also survives the run's
-	// tool calls, so the prompt cache no longer breaks mid-run over the role.
-	pi.on("before_agent_start", async (event, ctx) => {
-		// Re-resolve on session switch so the role never leaks across sessions.
-		const sid = ctx.sessionManager.getSessionId();
-		if (sid !== roleSid) loadOwnRole(sid);
+	// The run's start boundary: the spinner begins here and ends at agent_settled.
+	pi.on("before_agent_start", async () => {
 		runActive = true;
 		await refreshLabel();
-		if (!appendPromptPath) return;
-		let text: string;
-		try {
-			text = fs.readFileSync(appendPromptPath, "utf-8").trim();
-		} catch {
-			return; // role file gone: run without it rather than fail the turn
-		}
-		if (!text || event.systemPrompt.includes(text)) return;
-		return { systemPrompt: `${event.systemPrompt}\n\n${text}` };
 	});
 
 	pi.registerTool({
 		name: "peer_spawn",
 		label: "Spawn peer",
 		description:
-			`Spawn an equal pi peer in a tmux pane with a pre-assigned sessionId. ${SKILL_GATE} It returns only once the peer is verifiably up — it blocks up to ~${SPAWN_BOOT_TIMEOUT_MS / 1000}s until the peer labels the pane it was given, and reports a failure instead of handing back a sid that never booted. The returned sid becomes disk-durable a few seconds after return, when the peer submits its first message (pi persists the session file then, not at boot); a peer killed before that leaves no session — its sid goes dark (mail to it is rejected as unknown_session, resume reports not found). The task is delivered at launch as the peer's first user message. Use peer_send_mail for follow-up letters. prompt: path to a role file that stays with the peer across every start — ${ROLE_HINT} Pass a role whenever one fits the mission — it is the main way to shape a peer's stance. The peer-orchestrator skill describes what each role does; any other file path works for a custom role. context: omit = empty | fork:<sessionId> = fork that session's full history, and the forked peer also inherits its role unless prompt overrides it | handoff:<text> = custom context text (prepended to the first message).`,
+			`Spawn an equal pi peer in a tmux pane with a pre-assigned sessionId. ${SKILL_GATE} It returns only once the peer is verifiably up — it blocks up to ~${SPAWN_BOOT_TIMEOUT_MS / 1000}s until the peer labels the pane it was given, and reports a failure instead of handing back a sid that never booted. The returned sid becomes disk-durable a few seconds after return, when the peer submits its first message (pi persists the session file then, not at boot); a peer killed before that leaves no session — its sid goes dark (mail to it is rejected as unknown_session, resume reports not found). The task is delivered at launch as the peer's first user message. The peer runs on pi's own default model: neither your model nor one you name is propagated, so a peer's model is fixed by its own configuration, never by the spawner. The peer starts UNNAMED and is named only by itself via peer_name, so peer_list shows "—" for it and its letters leave from a bare sessionId until it does — that is expected, never a failed spawn. Nothing about the peer is assigned from outside: it is unnamed, and no role or procedure is installed in it — everything it knows about the mission arrives in the task, the context and later letters, so the task has to carry the whole brief. Use peer_send_mail for follow-up letters. context: omit = empty | fork:<sessionId> = fork that session's full history | handoff:<text> = custom context text (prepended to the first message).`,
 		promptGuidelines: [
 			"Use peer_spawn only when the user asked for parallel/independent work or a task clearly warrants a separate context; every letter sent via peer_send_mail costs the recipient one LLM turn.",
 		],
 		parameters: Type.Object({
-			name: Type.String({ description: "Session name seed; the peer is named '[peer]<name>'" }),
 			task: Type.String({ description: "Self-contained first message; delivered at launch as the peer's first user message" }),
-			prompt: Type.Optional(
-				Type.String({
-					description:
-						"Path to a role-prompt file (errors if it does not exist). The role stays with the peer across every start — spawn, mail revive, or a user-run /resume — and the file is re-read per turn, so editing it takes effect without respawning. Identity follows the session: /new inside a peer's pane starts a plain session, while a fork inherits the role of the session it branched from unless this overrides it. ${ROLE_HINT} Omit only when no role fits — a plain peer has no role discipline. Any other file path works for a custom role.",
-				}),
-			),
 			context: Type.Optional(
 				Type.String({
 					description:
-						"fork:<sessionId> | handoff:<text>; omit for empty context. fork: takes the exact lowercase 36-character sessionId (peer_list shows them); the forked peer inherits that session's role",
+						"fork:<sessionId> | handoff:<text>; omit for empty context. fork: takes the exact lowercase 36-character sessionId (peer_list shows them) and inherits that session's full history — nothing else comes along with it",
 				}),
 			),
-			model: Type.Optional(Type.String({ description: "Override model (provider/model-id)" })),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const fail = (code: string, detail: string) => errResult(code, detail, { ok: false });
@@ -687,11 +557,9 @@ export default function piPeer(pi: ExtensionAPI) {
 
 			// Pre-assigned id: --session-id creates exactly this session; the wait after launch only confirms it.
 			const sid = uuidv7();
-			const name = `[peer]${params.name}`;
 
 			let mode = "empty";
 			let forkSid: string | undefined;
-			let inheritedRole: string | undefined;
 			let payload: string | undefined;
 			const ctxArg = (params.context ?? "").trim();
 			if (ctxArg) {
@@ -701,11 +569,9 @@ export default function piPeer(pi: ExtensionAPI) {
 				if (kind === "fork") {
 					const src = rest.trim();
 					if (!UUID_RE.test(src)) return fail("bad_context", `fork: expects an exact lowercase sessionId, got "${rest}"`);
-					const source = findSessionById(await scanAllSessions(pi), src);
-					if (!source) return fail("unknown_session", `fork: no session with id ${src} (try peer_list)`);
+					if (!findSessionById(await scanAllSessions(pi), src)) return fail("unknown_session", `fork: no session with id ${src} (try peer_list)`);
 					mode = "fork";
 					forkSid = src;
-					inheritedRole = source.peer?.appendPrompt;
 				} else if (kind === "handoff") {
 					mode = "handoff";
 					payload = rest;
@@ -714,23 +580,9 @@ export default function piPeer(pi: ExtensionAPI) {
 				}
 			}
 
-			let role: string | undefined;
-			if (params.prompt) {
-				role = expandPath(params.prompt);
-				if (!fs.existsSync(role)) return fail("prompt_file_missing", `prompt file not found: ${params.prompt}`);
-			}
-			if (!role) role = inheritedRole;
-			if (role) writePeerRecord(sid, { appendPrompt: role });
-
-			// No --append-system-prompt: the role hook re-applies the role file every turn.
-			const piArgs: string[] = ["--session-id", sid, "--name", name];
-			let parentModel: string | undefined;
-			try {
-				const m = (ctx as any).model;
-				if (m?.id) parentModel = m.provider ? `${m.provider}/${m.id}` : m.id;
-			} catch {}
-			const model = params.model ?? parentModel;
-			if (model) piArgs.push("--model", model);
+			// No --name and no role of any kind: the peer is unnamed until it names itself, and the
+			// spawner hands it only the task and the context — nothing about it is assigned from outside.
+			const piArgs: string[] = ["--session-id", sid];
 			if (forkSid) piArgs.push("--fork", forkSid);
 
 			// Every failure path below removes the record, so a sid that never booted never lingers.
@@ -757,10 +609,10 @@ export default function piPeer(pi: ExtensionAPI) {
 				return fail("boot_failed", `${why} — pane=${launched.pane} (closed)`);
 			}
 			addContact(ctx.sessionManager.getSessionId(), sid); // a spawn counts as contact
-			const message = `peer launched: ${name} | sessionId=${sid} | context=${mode} | pane=${launched.pane} — the peer is up and the task was delivered as its first message; use peer_send_mail for follow-up letters`;
+			const message = `peer launched: sessionId=${sid} | context=${mode} | pane=${launched.pane} — the peer is up and the task was delivered as its first message. It starts unnamed: it names itself with peer_name, so peer_list shows "—" for it until then. Use peer_send_mail for follow-up letters`;
 			return {
 				content: [{ type: "text" as const, text: message }],
-				details: { ok: true, name, sessionId: sid, pane: launched.pane, contextMode: mode, message },
+				details: { ok: true, sessionId: sid, pane: launched.pane, contextMode: mode, message },
 			};
 		},
 	});
@@ -829,18 +681,18 @@ export default function piPeer(pi: ExtensionAPI) {
 		name: "peer_send_mail",
 		label: "Send letter",
 		description:
-			`Deliver a letter to another session's mailbox (ANY pi session — peers and human-started). ${SKILL_GATE} The recipient must already exist on disk: an id with no session file is rejected with an error and nothing is written or sent (a just-spawned peer becomes addressable a few seconds after peer_spawn returns, once it persists its session file). The letter is stored as a .md file whose frontmatter header (from + summary) you write via the summary parameter. The recipient's poll injects ONLY the summary plus the file path — never the full text; the recipient reads the full letter from that path itself and deletes the file afterwards. Notices reach a running session within ~${POLL_MS / 1000}s — via steer while it is running, via followUp when it is idle — and multiple pending notices are merged into one message. A dead recipient is revived automatically, whether it was spawned as a peer or started by a human (this tool blocks up to ~${REVIVE_TIMEOUT_MS / 1000}s and reports whether the revive succeeded), and reads the notice at boot; if the revive fails the letter stays queued and is read when it next starts. The summary must be self-contained: state who you are (name/sessionId) and what the letter is about; the letter body should also say whether a reply is needed and where to send it.`,
+			`Deliver a letter to another session's mailbox (ANY pi session — peers and human-started). ${SKILL_GATE} The recipient must already exist on disk: an id with no session file is rejected with an error and nothing is written or sent (a just-spawned peer becomes addressable a few seconds after peer_spawn returns, once it persists its session file). The letter is stored as a .md file whose frontmatter header (from + headline) you write via the headline parameter. The headline is THE ONLY TEXT THE RECIPIENT SEES before opening the letter: the poll injects the headline plus the file path — never the mail body — so it is not a summary but the line that must make the recipient decide whether this letter matters. Notices reach a running session within ~${POLL_MS / 1000}s — via steer while it is running, via followUp when it is idle — and multiple pending notices are merged into one message. A dead recipient is revived automatically, whether it was spawned as a peer or started by a human (this tool blocks up to ~${REVIVE_TIMEOUT_MS / 1000}s and reports whether the revive succeeded), and reads the notice at boot; if the revive fails the letter stays queued and is read when it next starts. The headline must be self-contained: state who you are (name/sessionId) and what the letter is about, and whether a reply is wanted; the letter body carries everything else, so it can be long.`,
 		promptGuidelines: [
-			"Batch peer_send_mail letters and keep them substantive: never send acknowledgements or small talk. Multiple pending notices are merged into one message, so one letter per topic is enough. Write a good summary — it is all the recipient sees before deciding to open the letter file.",
+			"Batch peer_send_mail letters and keep them substantive: never send acknowledgements or small talk. Multiple pending notices are merged into one message, so one letter per topic is enough. Write a good headline — it is all the recipient sees before deciding whether to open the letter file, so it has to stand on its own.",
 		],
 		parameters: Type.Object({
 			to: Type.String({
 				description:
 					"Recipient sessionId: the exact lowercase 36-character UUID as peer_list prints it. The session must already exist on disk — an id with no session file is rejected and nothing is sent. Prefixes, a different case and any other variant are rejected — an id is never normalised into a match.",
 			}),
-			summary: Type.String({
+			headline: Type.String({
 				description:
-					"One-paragraph summary written into the letter's header and injected into the recipient (the full text is NOT injected): your identity (name/sessionId) + the letter's main content/ask. Keep it to one or two lines.",
+					"The one or two lines the recipient sees FIRST — injected as-is, while the body is not: your identity (name/sessionId), the letter's main content/ask, and whether a reply is wanted. Written into the letter's frontmatter header; the recipient must be able to triage the letter from it alone.",
 			}),
 			message: Type.String({ description: "Full letter text; stored in the letter file for the recipient to read" }),
 		}),
@@ -870,7 +722,7 @@ export default function piPeer(pi: ExtensionAPI) {
 			const self = ctx.sessionManager.getSessionId();
 			const selfName = findSessionById(records, self)?.name;
 			const from = selfName ? `${selfName} (sessionId: ${self})` : `sessionId: ${self}`;
-			const letterFile = await post(sid, params.message, { from, summary: params.summary });
+			const letterFile = await post(sid, params.message, { from, headline: params.headline });
 			addContact(self, sid); // an exchanged letter counts as contact
 			const label = target.name ?? sid;
 			const done = (state: string, text: string) => ({
@@ -901,7 +753,7 @@ export default function piPeer(pi: ExtensionAPI) {
 		name: "peer_name",
 		label: "Read or set own session name",
 		description:
-			"Read or set THIS session's name — a peer's identity carrier: it declares what this session does, what it is responsible for, and its current state; peer_list shows it first, and it is often the only thing a reader sees before deciding to mail, fork, or skip. " + SKILL_GATE + " Omit name to read the current name exactly as it exists on disk — the last session_info entry of this session's file, the same value every external reader sees; a session with no name entry reads as unnamed. Pass name to set it — effective immediately for this process and on disk. This tool never touches another session: to change another session's name (dead or alive — peer_send_mail revives a dead recipient), send a letter stating the reason and the new name; the recipient renames itself.",
+			"Read or set THIS session's name — a peer's identity carrier: it declares what this session does, what it is responsible for, and its current state; peer_list shows it first, and it is often the only thing a reader sees before deciding to mail, fork, or skip. A session starts unnamed and no one can name it from outside: peer_spawn has no name parameter, so a spawned peer names itself in its first turn. " + SKILL_GATE + " Omit name to read the current name exactly as it exists on disk — the last session_info entry of this session's file, the same value every external reader sees; a session with no name entry reads as unnamed. Pass name to set it — effective immediately for this process and on disk. This tool never touches another session: to change another session's name (dead or alive — peer_send_mail revives a dead recipient), send a letter stating the reason and the new name; the recipient renames itself.",
 		promptGuidelines: [
 			"A name change is almost always a state change: update your own name with peer_name in the same run that changes your state (retirement, redirection, reassignment) — never rename another session, ask it by letter.",
 		],
