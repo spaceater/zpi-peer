@@ -60,16 +60,19 @@ function shq(s: string): string {
 }
 
 /** pi + optional first user message. Works under node, bun and the compiled binary; PI_PEER_CMD,
- *  when set, overrides the launcher (a deployment pin). Nothing holds the pane open, so a
- *  peer's window closes with its pi. */
+ *  when set, overrides the launcher (a deployment pin) — it wins over every auto-detection, because
+ *  it is the only thing that keeps a peer inside a sandbox (the launcher is a fresh cell that
+ *  re-exports it); a dev-source or node/bun run must honour it exactly like the compiled binary.
+ *  Nothing holds the pane open, so a peer's window closes with its pi. */
 function buildCommand(opts: { args: string[]; firstMessage?: string }): string {
 	const script = process.argv[1];
-	const launcher =
-		script && !script.startsWith("/$bunfs/root/") && fs.existsSync(script)
+	const launcher = process.env.PI_PEER_CMD
+		? [process.env.PI_PEER_CMD]
+		: script && !script.startsWith("/$bunfs/root/") && fs.existsSync(script)
 			? [process.execPath, script]
 			: /^(node|bun)(\.exe)?$/i.test(path.basename(process.execPath))
 				? ["pi"]
-				: [process.env.PI_PEER_CMD || process.execPath];
+				: [process.execPath];
 	const msg = opts.firstMessage;
 	const positional = msg === undefined || msg === "" ? "" : ` -- ${shq(/^[-@]/.test(msg) ? ` ${msg}` : msg)}`;
 	return `${[...launcher, ...opts.args].map(shq).join(" ")}${positional}`;
