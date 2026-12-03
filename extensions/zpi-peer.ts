@@ -729,39 +729,93 @@ export default function piPeer(pi: ExtensionAPI) {
 	let stopLoop: (() => void) | null = null;
 
 	// tmux has no idea what an agent is doing, so every TUI tmux session appends its state to its own window
-	// name: `<window name> [<state>]`. Herdr tracks agent state itself, so it gets no suffix from here.
+	// name: `<window name> <slot><slot>…`, one slot per pane in that window. Herdr tracks agent state itself,
+	// so it gets no slot from here.
 	const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 	const ANIM_MS = 200;
+	// A pane that exits takes its slot option with it, but the name it left behind keeps the slot until some
+	// surviving pane recomposes — so idle sessions re-read the window now and then, not only on transitions.
+	const LABEL_SYNC_MS = 10_000;
+	const PANE_SLOT = "@zpi-peer-slot";
 	let statusPane: string | null = null;
-	let baseName: string | null = null;
 	let runActive = false;
 	let blockedActive = false;
 	let animFrame = 0;
 	let animTimer: ReturnType<typeof setInterval> | null = null;
-	let lastLabel: string | null = null;
+	let syncTimer: ReturnType<typeof setInterval> | null = null;
 
-	// The name as tmux has it, minus any state slot a previous session left behind in the same window.
-	const windowBase = async (pi: ExtensionAPI, pane: string): Promise<string> => {
-		const r = await pi.exec("tmux", ["display-message", "-p", "-t", pane, "#{window_name}"], { timeout: 1500 }).catch(() => null);
-		const name = (r?.code === 0 ? r.stdout.trim() : "") || "pi";
-		return name.replace(/ \[[^\[\]]{0,2}\]$/, "");
+	// A window holds several panes, and each pane has its own state — so a pane's state slot lives in a tmux
+	// pane option, and the window name is composed from EVERY pane's slot in pane order. One pane writing the
+	// whole name would make the last writer win and erase its neighbours' slots.
+	const paneSlot = async (pane: string, value: string): Promise<boolean> => {
+		const r = await pi.exec("tmux", ["set-option", "-p", "-t", pane, PANE_SLOT, value], { timeout: 1500 }).catch(() => null);
+		return r?.code === 0;
+	};
+
+	// The window's own name, with any state slot run a session left at its end removed.
+	const windowBase = (name: string): string => name.replace(/(?:\s*\[[^\[\]]{0,2}\])+$/, "").trim() || "pi";
+
+	type Slots = { win: string; actual: string; base: string; before: string; after: string };
+
+	const readSlots = async (pane: string): Promise<Slots | null> => {
+		const w = await pi.exec("tmux", ["display-message", "-p", "-t", pane, "#{window_id}"], { timeout: 1500 }).catch(() => null);
+		const win = w?.code === 0 ? w.stdout.trim() : "";
+		if (!win) return null;
+		const l = await pi.exec("tmux", ["list-panes", "-t", win, "-F", `#{window_name}\t#{pane_index}\t#{pane_id}\t#{${PANE_SLOT}}`], { timeout: 1500 }).catch(() => null);
+		if (!l || l.code !== 0) return null;
+		const rows = l.stdout
+			.split("\n")
+			.map((line) => line.split("\t"))
+			.filter((cells) => cells.length >= 4)
+			.sort((a, b) => Number(a[1]) - Number(b[1]));
+		let before = "";
+		let after = "";
+		let seen = false;
+		for (const [name, , id, slot] of rows) {
+			if (!seen && !(name || "").trim()) continue;
+			if (id === pane) {
+				seen = true;
+				continue;
+			}
+			if (seen) after += (slot ?? "").trim();
+			else before += (slot ?? "").trim();
+		}
+		if (!seen) return null;
+		const actual = (rows[0]?.[0] ?? "").trim();
+		return { win, actual, base: windowBase(actual), before, after };
 	};
 
 	// Idle is a blank slot, not a glyph: an empty `[ ]` says "nothing happening" without adding noise.
 	const stateIcon = (): string =>
 		blockedActive ? "⏸" : runActive || compactionActive ? SPINNER[animFrame % SPINNER.length] : " ";
 
-	const writeLabel = async (reuseBase: boolean): Promise<void> => {
+	let slots: Slots | null = null;
+
+	const writeLabel = async (reuseSlots: boolean): Promise<void> => {
 		const pane = statusPane;
 		if (!pane) return;
-		if (!reuseBase || baseName === null) baseName = await windowBase(pi, pane);
-		const label = `${baseName} [${stateIcon()}]`;
-		if (label === lastLabel) return;
-		lastLabel = label;
+		if (!reuseSlots || slots === null) {
+			const fresh = await readSlots(pane);
+			if (!fresh) {
+				statusPane = null;
+				return;
+			}
+			slots = fresh;
+		}
+		const seg = `[${stateIcon()}]`;
 		try {
+			// Reuse the neighbour slots only while an animation runs: then just this pane's own slot changes,
+			// and a full recompose four times a second would spawn a tmux client per frame for nothing.
+			if (!(await paneSlot(pane, seg))) {
+				statusPane = null;
+				return;
+			}
+			const label = `${slots.base} ${slots.before}${seg}${slots.after}`.trimEnd();
+			if (label === slots.actual) return;
 			// rename-window clears automatic-rename, so the label sticks instead of reverting to "pi".
-			const r = await pi.exec("tmux", ["rename-window", "-t", pane, label], { timeout: 1500 });
+			const r = await pi.exec("tmux", ["rename-window", "-t", slots.win, label], { timeout: 1500 });
 			if (r.code !== 0) statusPane = null;
+			else slots.actual = label;
 		} catch {
 			statusPane = null;
 		}
@@ -773,7 +827,9 @@ export default function piPeer(pi: ExtensionAPI) {
 			animFrame = 0;
 			animTimer = setInterval(() => {
 				animFrame++;
-				void writeLabel(true);
+				// A neighbour's slot can change mid-run, so every fifth frame recomposes instead of reusing
+				// what was cached when this run started.
+				void writeLabel(animFrame % 5 !== 0);
 			}, ANIM_MS);
 			animTimer.unref?.();
 		} else if (!busy && animTimer) {
@@ -820,6 +876,11 @@ export default function piPeer(pi: ExtensionAPI) {
 		// tmux renames a window after its foreground process only once that process is running, so the first
 		// write waits for it: writing earlier would freeze the startup name (`tmux`) by clearing auto-rename.
 		setTimeout(() => void refreshLabel(), 1000).unref?.();
+		if (syncTimer) clearInterval(syncTimer);
+		syncTimer = setInterval(() => {
+			if (!runActive && !blockedActive && !compactionActive) void writeLabel(false);
+		}, LABEL_SYNC_MS);
+		syncTimer.unref?.();
 		stopLoop?.();
 		stopLoop = startInboxLoop(pi, sid, () => ctx.isIdle());
 	});
