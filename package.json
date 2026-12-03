@@ -16,7 +16,8 @@
   "homepage": "https://github.com/spaceater/zpi-peer#readme",
   "files": [
     "extensions",
-    "skills"
+    "skills",
+    "CHANGELOG.md"
   ],
   "pi": {
     "extensions": [
