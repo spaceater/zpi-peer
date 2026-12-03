@@ -733,9 +733,11 @@ export default function piPeer(pi: ExtensionAPI) {
 	// so it gets no slot from here.
 	const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 	const ANIM_MS = 200;
-	// A pane that exits takes its slot option with it, but the name it left behind keeps the slot until some
-	// surviving pane recomposes — so idle sessions re-read the window now and then, not only on transitions.
-	const LABEL_SYNC_MS = 10_000;
+	// A pane that exits, or moves to another position, takes the name it left behind with it — and tmux has no
+	// event for either — so idle sessions poll the window: a layout string is one cheap read, a full recompose
+	// every few ticks also catches a window renamed by hand underneath the slots.
+	const LABEL_TICK_MS = 3000;
+	const FULL_SYNC_EVERY = 4;
 	const PANE_SLOT = "@zpi-peer-slot";
 	let statusPane: string | null = null;
 	let runActive = false;
@@ -755,24 +757,25 @@ export default function piPeer(pi: ExtensionAPI) {
 	// The window's own name, with any state slot run a session left at its end removed.
 	const windowBase = (name: string): string => name.replace(/(?:\s*\[[^\[\]]{0,2}\])+$/, "").trim() || "pi";
 
-	type Slots = { win: string; actual: string; base: string; before: string; after: string };
+	type Slots = { win: string; actual: string; layout: string; base: string; before: string; after: string };
 
 	const readSlots = async (pane: string): Promise<Slots | null> => {
 		const w = await pi.exec("tmux", ["display-message", "-p", "-t", pane, "#{window_id}"], { timeout: 1500 }).catch(() => null);
 		const win = w?.code === 0 ? w.stdout.trim() : "";
 		if (!win) return null;
-		const l = await pi.exec("tmux", ["list-panes", "-t", win, "-F", `#{window_name}\t#{pane_index}\t#{pane_id}\t#{${PANE_SLOT}}`], { timeout: 1500 }).catch(() => null);
+		const l = await pi.exec("tmux", ["list-panes", "-t", win, "-F", `#{window_layout}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{${PANE_SLOT}}`], { timeout: 1500 }).catch(() => null);
 		if (!l || l.code !== 0) return null;
+		// Pane index IS the position in the window — a pane moved elsewhere comes back under a different index —
+		// so sorting by it puts the slots in the order the panes are laid out on screen.
 		const rows = l.stdout
 			.split("\n")
 			.map((line) => line.split("\t"))
-			.filter((cells) => cells.length >= 4)
-			.sort((a, b) => Number(a[1]) - Number(b[1]));
+			.filter((cells) => cells.length >= 5)
+			.sort((a, b) => Number(a[2]) - Number(b[2]));
 		let before = "";
 		let after = "";
 		let seen = false;
-		for (const [name, , id, slot] of rows) {
-			if (!seen && !(name || "").trim()) continue;
+		for (const [, , , id, slot] of rows) {
 			if (id === pane) {
 				seen = true;
 				continue;
@@ -781,8 +784,8 @@ export default function piPeer(pi: ExtensionAPI) {
 			else before += (slot ?? "").trim();
 		}
 		if (!seen) return null;
-		const actual = (rows[0]?.[0] ?? "").trim();
-		return { win, actual, base: windowBase(actual), before, after };
+		const actual = (rows[0]?.[1] ?? "").trim();
+		return { win, actual, layout: (rows[0]?.[0] ?? "").trim(), base: windowBase(actual), before, after };
 	};
 
 	// Idle is a blank slot, not a glyph: an empty `[ ]` says "nothing happening" without adding noise.
@@ -790,6 +793,23 @@ export default function piPeer(pi: ExtensionAPI) {
 		blockedActive ? "⏸" : runActive || compactionActive ? SPINNER[animFrame % SPINNER.length] : " ";
 
 	let slots: Slots | null = null;
+	let lastLayout: string | null = null;
+
+	// The cheap half of the poll: one read of the window's layout string, and a recompose only when panes were
+	// added, closed or moved — the only things that can reorder or drop a slot.
+	const layoutMoved = async (): Promise<boolean> => {
+		const pane = statusPane;
+		if (!pane) return false;
+		const r = await pi.exec("tmux", ["display-message", "-p", "-t", pane, "#{window_layout}"], { timeout: 1500 }).catch(() => null);
+		const layout = r?.code === 0 ? r.stdout.trim() : "";
+		if (!layout) {
+			statusPane = null;
+			return false;
+		}
+		if (layout === lastLayout) return false;
+		lastLayout = layout;
+		return true;
+	};
 
 	const writeLabel = async (reuseSlots: boolean): Promise<void> => {
 		const pane = statusPane;
@@ -801,6 +821,7 @@ export default function piPeer(pi: ExtensionAPI) {
 				return;
 			}
 			slots = fresh;
+			lastLayout = fresh.layout;
 		}
 		const seg = `[${stateIcon()}]`;
 		try {
@@ -877,9 +898,13 @@ export default function piPeer(pi: ExtensionAPI) {
 		// write waits for it: writing earlier would freeze the startup name (`tmux`) by clearing auto-rename.
 		setTimeout(() => void refreshLabel(), 1000).unref?.();
 		if (syncTimer) clearInterval(syncTimer);
+		let ticks = 0;
 		syncTimer = setInterval(() => {
-			if (!runActive && !blockedActive && !compactionActive) void writeLabel(false);
-		}, LABEL_SYNC_MS);
+			if (runActive || blockedActive || compactionActive) return;
+			ticks++;
+			if (ticks % FULL_SYNC_EVERY === 0) void writeLabel(false);
+			else void layoutMoved().then((moved) => (moved ? writeLabel(false) : undefined));
+		}, LABEL_TICK_MS);
 		syncTimer.unref?.();
 		stopLoop?.();
 		stopLoop = startInboxLoop(pi, sid, () => ctx.isIdle());

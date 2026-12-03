@@ -15,7 +15,7 @@ Peers are equal instances, not subordinates: each runs in its own terminal — a
 - **Spawn**: a peer is launched in a new window or tab of your own carrier, with a pre-assigned sessionId, on pi's own default model. `peer_spawn` returns only once the peer is verifiably up, and reports a failure instead of a sid that never booted.
 - **Liveness**: a session is alive exactly while its process is alive. Ending the peer (closing its window, killing its tmux pane, closing its Herdr tab, or killing the process) makes the session id go dark; the session file remains on disk.
 - **Revive**: a dark session is restarted with `pi --session <sid>`, restoring its full history. The sid becomes disk-durable once the peer submits its first message; a peer killed before that cannot be resumed.
-- **State on screen**: in tmux the window title carries the session name followed by its current state (idle, working, or blocked on a dialog). Herdr shows a pane's agent state by itself. An unnamed session shows its sessionId.
+- **State on screen**: in tmux the window title carries the session name followed by one state slot per pane, in the order the panes are laid out (idle, working, or blocked on a dialog); a pane that does not run pi contributes nothing, and moving panes reorders the slots. Herdr shows a pane's agent state by itself. An unnamed session shows its sessionId.
 - **The normal workflow works**: switch windows or panes, watch a peer work live, kill it by hand when done.
 
 ### If you use tmux
