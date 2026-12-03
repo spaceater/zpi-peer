@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.2.0] - 2026-12-03
+## [3.2.1] - 2026-12-03
 
 A peer is no longer a tmux thing: three platforms, three carriers.
 
