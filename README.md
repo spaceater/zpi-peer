@@ -26,8 +26,6 @@ Turn pane borders on — pi keeps each pane's terminal title up to date as `<nam
 set -g pane-border-status top
 ```
 
-`pane-border-format` already includes `#{pane_title}` by default, so that one line is all it takes; add `set -g pane-border-format '#{pane_index} #{pane_title}'` if you want a tighter border.
-
 ## The four tools
 
 - **`peer_spawn(task, context?)`** — launch an equal peer in its own terminal (a console window, a tmux window, or a Herdr tab, matching where you run). `task` is delivered as the peer's first user message; `context` is `fork:<sessionId>` (inherit that session's full history, nothing else), `handoff:<text>` (your own text, prepended to the task), or omitted. There is no name, model or role parameter: the peer starts unnamed and runs on pi's default model.
