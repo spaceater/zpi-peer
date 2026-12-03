@@ -2,19 +2,25 @@
 
 Equal, durable pi peers plus a letter channel between any pi sessions, for [pi](https://github.com/earendil-works/pi).
 
-Peers are equal instances, not subordinates: each runs in its own tmux pane, with its own context, its own token budget, and its own mistakes. tmux is the single source of truth for who is alive — every peer pane carries an `@pi_sid` label, and a session is considered alive exactly while a live pane still holds its label. When the pane dies, the session id goes dark but its history stays durable on disk, so the peer can always be brought back.
+Peers are equal instances, not subordinates: each runs in its own terminal — a console window, a tmux window, or a Herdr tab, whichever matches where the spawning pi runs — with its own context, its own token budget, and its own mistakes. A peer is an ordinary separate pi process, so when it exits its session id goes dark while its history stays durable on disk, and the peer can always be brought back.
 
-## Management via tmux
+## Platforms
 
-- **Spawn**: a peer is launched in a new, detached tmux pane with a pre-assigned sessionId, on pi's own default model. `peer_spawn` returns only once the peer is verifiably up — it waits until the pane carries the `@pi_sid` label, and reports a failure instead of a sid that never booted.
-- **Liveness**: `@pi_sid` pane labels are the liveness signal. Killing the pane (or the whole window) ends the peer; the session file remains on disk.
-- **Revive**: a dark session is restarted with `pi --session <sid>` in a fresh pane, restoring its full history. The sid becomes disk-durable once the peer submits its first message; a peer killed before that cannot be resumed.
-- **Window label**: the pane's window is named `<state glyph><session name>`, where the glyph is none when idle, an animated braille spinner while a run or compaction is in flight, and a blinking pause while a dialog waits. An unnamed session shows its sessionId.
-- **Normal tmux workflow works**: switch panes/windows, watch a peer work live in its pane, kill it with tmux when done.
+- **Linux, macOS, Windows.** Windows needs no WSL or Cygwin: a peer opens in a native console window.
+- **Three carriers**: a console window, a tmux window, or a Herdr tab. A peer lands in the carrier the spawning pi itself runs in, and a revive lands there too.
+- **macOS has not been exercised yet.** It is built for, not tested on: if anything misbehaves there — spawn, revive, letters — please open an issue at <https://github.com/spaceater/zpi-peer/issues>.
+
+## Management
+
+- **Spawn**: a peer is launched in a new window or tab of your own carrier, with a pre-assigned sessionId, on pi's own default model. `peer_spawn` returns only once the peer is verifiably up, and reports a failure instead of a sid that never booted.
+- **Liveness**: a session is alive exactly while its process is alive. Ending the peer (closing its window, killing its tmux pane, closing its Herdr tab, or killing the process) makes the session id go dark; the session file remains on disk.
+- **Revive**: a dark session is restarted with `pi --session <sid>`, restoring its full history. The sid becomes disk-durable once the peer submits its first message; a peer killed before that cannot be resumed.
+- **State on screen**: in tmux the window title carries the session name followed by its current state (idle, working, or blocked on a dialog). Herdr shows a pane's agent state by itself. An unnamed session shows its sessionId.
+- **The normal workflow works**: switch windows or panes, watch a peer work live, kill it by hand when done.
 
 ## The four tools
 
-- **`peer_spawn(task, context?)`** — launch an equal peer in a detached tmux pane. `task` is delivered as the peer's first user message; `context` is `fork:<sessionId>` (inherit that session's full history, nothing else), `handoff:<text>` (your own text, prepended to the task), or omitted. There is no name, model or role parameter: the peer starts unnamed and runs on pi's default model.
+- **`peer_spawn(task, context?)`** — launch an equal peer in its own terminal (a console window, a tmux window, or a Herdr tab, matching where you run). `task` is delivered as the peer's first user message; `context` is `fork:<sessionId>` (inherit that session's full history, nothing else), `handoff:<text>` (your own text, prepended to the task), or omitted. There is no name, model or role parameter: the peer starts unnamed and runs on pi's default model.
 - **`peer_list(contact?, page?)`** — list sessions with their contact counts, cwd and sessionId, newest first, 15 per page. Filter by contact (`"self"` = the sessions you have spawned or exchanged letters with; any sessionId = who that session communicated with).
 - **`peer_send_letter(to, headline, message)`** — deliver a letter to one or more pi sessions' mailboxes, peers and human-started alike. `to` is a list: every id must already exist on disk, or the whole call is rejected and nothing is sent — so one letter can reach several sessions that all need it, without repeating the call. `headline` is the only text injected into the recipient — the body is not — so it has to let them triage the letter alone; the recipient reads the body from the letter file and then moves it into the mailbox's `archive/`, so the inbox stays clean and the letter is kept. Dead recipients are revived automatically, in parallel.
 - **`peer_name(name?)`** — read or set a session's own name. Omit the argument to read the name as it exists on disk (the last `session_info` entry — the same value every external reader sees); pass a name to set it, effective immediately. The tool never touches another session: renaming another peer goes through a letter, so the peer also learns why its name changed.
@@ -41,7 +47,7 @@ zpi-peer only adds tools and session-scoped handlers and patches no pi internals
 
 ## Automatic revival
 
-Mailing a dead recipient revives it automatically: the letter is written first, then the session is relaunched via `pi --session <sid>` in a new tmux pane, and the call waits (up to ~25s) until the pane is verifiably up — a running session gets the notice within ~1.5s (steer while running, followUp when idle). If the revive fails, the letter stays queued and is read at the next start. The mechanism never bypasses pi's own resume logic: no label within the budget (pi exited, or waits at an interactive prompt) counts as a failure.
+Mailing a dead recipient revives it automatically: the letter is written first, then the session is relaunched via `pi --session <sid>` in a new window of the caller's carrier, and the call waits (up to ~25s) until the peer is verifiably up — a running session gets the notice within ~1.5s (steer while running, followUp when idle). If the revive fails, the letter stays queued and is read at the next start. The revive never bypasses pi's own resume logic: a peer that is not up within the budget (pi exited, or waits at an interactive prompt) counts as a failure.
 
 ## Bundled skill
 

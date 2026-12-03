@@ -11,7 +11,7 @@ Work directly by default; spawn a peer only when the user asked for parallel/ind
 # The four tools
 
 ## `peer_spawn(task, context?)`
-Creates a peer in its own tmux pane, blocks until it is verifiably up (up to ~20s), and returns its sessionId. The peer is unnamed — only it can name itself — and it receives `task` as its first message, so it starts working as soon as it boots. Use `peer_send_letter` for everything after that.
+Creates a peer in its own terminal — a new console window, a new tmux window, or a new Herdr tab, whichever matches where you run — blocks until it is verifiably up (up to ~20s), and returns its sessionId. The peer is unnamed — only it can name itself — and it receives `task` as its first message, so it starts working as soon as it boots. Use `peer_send_letter` for everything after that.
 
 The returned sessionId becomes addressable only once the peer persists its session file — pi writes that file when the peer submits its first message, not at boot. A peer killed before then leaves no session behind: mail to that sid is rejected as `unknown_session`, and resume reports not found. The peer runs on pi's own default model — neither your model nor one you name is propagated, so its model is fixed by its own configuration, never by the spawner. An unnamed peer shows as "—" in `peer_list` and its letters leave from a bare sessionId; that is expected, never a failed spawn.
 
@@ -37,7 +37,7 @@ The three briefs below are examples of what you can put into the task content to
 Every id must already exist on disk: one malformed or unknown id rejects the whole call and nothing is written — an unreadable letter in a dead mailbox is invisible to both sides. A just-spawned peer becomes addressable a few seconds after `peer_spawn` returns, once it persists its session file.
 Delivers the same letter to each recipient's mailbox as a .md file with a frontmatter header (from + headline). The recipient's poll injects only the headline plus the file path; the recipient reads the full letter itself and then moves it into the mailbox's `archive/`, so the inbox stays clean and the letter is kept.
 The headline is all the recipient sees before opening the letter — it is injected as-is, the body is not. Write it as the line that lets the recipient triage the letter: who you are (name/sessionId), what it is about, and whether a reply is wanted. The body carries everything else, so it can be long; it must be self-contained: state whether a reply is needed and where to send it. Batch related matters into one letter, and never send acknowledgements or small talk.
-Notices reach a running session within seconds and pending notices merge into one message. Dead recipients are revived automatically, all in parallel — the call may block up to ~25s and reports what became of each; on failure that letter stays queued and is read whenever the session next runs.
+Notices reach a running session within seconds and pending notices merge into one message. Dead recipients are revived automatically, all in parallel — the call may block up to ~25s and reports what became of each; on failure (the peer could not be started), that letter stays queued and is read whenever the session next runs.
 
 ## `peer_list(contact?, page?)`
 Lists sessions with their contact count, cwd, and sessionId — newest first, 15 per page; the first line summarises the total count and the current page (pass `page` for older ones). One line per session: `name | contacts: N | cwd | YYYY-MM-DD HH:MM | sessionId`.
