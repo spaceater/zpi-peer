@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.2.2] - 2026-12-04
+
+Re-verified against pi 1.8.0 — the extension itself is unchanged. 1.8.0 adds `pi.appendUsage()` and changes nothing this package touches: `SessionManager.listAll()`, `pi.exec()`, and the tool and event surface all keep their shape.
+
 ## [3.2.1] - 2026-12-03
 
 A peer is no longer a tmux thing: three platforms, three carriers.
