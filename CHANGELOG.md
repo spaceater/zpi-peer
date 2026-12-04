@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.2.3] - 2026-12-04
+
+- Render tmux state slots in the window status bar in current pane order. Each slot disappears when its Pi exits, and window names keep their own text.
+
 ## [3.2.1] - 2026-12-03
 
 A peer is no longer a tmux thing: three platforms, three carriers.

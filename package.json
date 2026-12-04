@@ -1,6 +1,6 @@
 {
   "name": "@semanaut/zpi-peer",
-  "version": "3.2.2",
+  "version": "3.2.3",
   "piVersion": "1.8.0",
   "description": "pi extension: equal, durable pi peers, each in its own terminal — a console window, a tmux window, or a Herdr tab, whichever matches where the spawning pi runs — plus a letter channel between any pi sessions. Runs on Linux, macOS and Windows; macOS has not been exercised yet, so report anything that breaks at https://github.com/spaceater/zpi-peer/issues. Tools: peer_spawn (launch a peer in its own terminal, on pi's default model), peer_list (list sessions with their contact counts), peer_send_letter (deliver a letter to one or more sessions; its headline is the only text injected into each recipient, which is revived if dead), peer_name (read or set a session's own name — its identity carrier). Nothing is assigned to a peer from outside — no name, no model, no role: everything it knows arrives in the task, the context and later letters. Developed against the pi version given by the piVersion field",
   "type": "module",
