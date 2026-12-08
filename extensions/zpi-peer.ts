@@ -626,14 +626,24 @@ const boxDir = (sid: string) => path.join(getAgentDir(), "peer", "letters", sid)
 const archiveDir = (sid: string) => path.join(boxDir(sid), "archive");
 const oneLine = (s: string) => s.replace(/\s+/g, " ").trim();
 
+// A letter is a frontmatter header (from + headline) plus, optionally, a body. Whether it has a body
+// is read from the file itself rather than trusted from a sender-supplied flag, so the poll and the
+// notice can never disagree about what the recipient was handed.
+function splitLetter(text: string): { header: string; body: string } {
+	const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text);
+	return { header: match?.[1] ?? "", body: (match ? text.slice(match[0].length) : text).trim() };
+}
+
 function formatNotice(file: string, text: string): string {
-	const header = /^---\r?\n([\s\S]*?)\r?\n---/.exec(text)?.[1] ?? "";
+	const { header, body } = splitLetter(text);
 	const pick = (key: string) => new RegExp(`^${key}:[ \\t]*(.*)$`, "m").exec(header)?.[1]?.trim() || null;
 	return [
 		`New letter received.`,
 		`From: ${pick("from") ?? "unknown sender"}`,
 		`Headline: ${pick("headline") ?? "(no headline header)"}`,
-		`Full letter file: "${file}" — read it yourself with the read tool, then move it into the archive with mv "${file}" "${path.join(path.dirname(file), "archive")}/" so the mailbox stays clean.`,
+		body
+			? `Full letter file: "${file}" — read it yourself with the read tool, then move it into the archive: "${path.join(path.dirname(file), "archive")}/" so the mailbox stays clean.`
+			: `This letter has no body and the headline is the entire message, so there is nothing else to read. The letter has been moved automatically to "${file}".`,
 	].join("\n");
 }
 
@@ -645,11 +655,13 @@ function ensureBox(sid: string): void {
 	} catch {}
 }
 
-async function post(sid: string, message: string, header: { from: string; headline: string }): Promise<string> {
+// A null body writes the header alone: the letter is then complete in the moment its notice is
+// injected, which is what lets the poll file it away without the recipient's help.
+async function post(sid: string, body: string | null, header: { from: string; headline: string }): Promise<string> {
 	ensureBox(sid);
 	const dir = boxDir(sid);
 	const file = path.join(dir, `${PENDING}${randomBytes(8).toString("hex")}.md`);
-	const text = `---\nfrom: ${oneLine(header.from)}\nheadline: ${oneLine(header.headline)}\n---\n\n${message}\n`;
+	const text = `---\nfrom: ${oneLine(header.from)}\nheadline: ${oneLine(header.headline)}\n---\n${body === null ? "" : `\n${body}\n`}`;
 	const tmp = `${file}.tmp`;
 	fs.writeFileSync(tmp, text);
 	fs.renameSync(tmp, file);
@@ -691,9 +703,14 @@ function startInboxLoop(pi: ExtensionAPI, sid: string, isIdle: () => boolean): (
 				} catch {
 					continue;
 				}
+				// Only a bodyless letter is filed by the poll: its headline is the whole content, so the
+				// notice announcing it has already consumed it. A letter with a body is merely indexed by
+				// its notice, so it stays in the mailbox until the model that read it moves it into the
+				// archive — that move is the only record of "this letter entered a context", and the poll
+				// must not forge it.
 				batch.push({
 					pendingPath: path.join(dir, name),
-					finalPath: path.join(dir, name.slice(PENDING.length)),
+					finalPath: path.join(splitLetter(text).body ? dir : archiveDir(sid), name.slice(PENDING.length)),
 					text,
 				});
 			}
@@ -1055,6 +1072,7 @@ export default function piPeer(pi: ExtensionAPI) {
 			`Deliver a letter to one or more pi sessions' mailboxes (peers and human-started alike). Dead recipients are revived automatically, so one call can block up to ~${REVIVE_TIMEOUT_MS / 1000}s. ${SKILL_GATE}`,
 		promptGuidelines: [
 			"peer_send_letter: address only the sessions that need the letter — each recipient costs one LLM turn.",
+			"peer_send_letter: omit message only when the headline already says everything; a bodyless letter costs the recipient the same turn.",
 		],
 		parameters: Type.Object({
 			to: Type.Array(
@@ -1066,9 +1084,14 @@ export default function piPeer(pi: ExtensionAPI) {
 			),
 			headline: Type.String({
 				description:
-					"The only text the recipient sees before opening the letter: who you are (name/sessionId), what it is about, whether a reply is wanted",
+					"The only text the recipient sees before opening the letter: who you are (name/sessionId), what it is about, whether a reply is wanted. With no message body it is the entire letter, so it must carry the whole content itself",
 			}),
-			message: Type.String({ description: "Letter body; may be long — say where to reply" }),
+			message: Type.Optional(
+				Type.String({
+					description:
+						"Letter body; may be long — say where to reply. Omit it (or pass an empty string) for a bodyless letter: the headline is then the whole message, the recipient has nothing to read, and the letter is filed into its archive automatically",
+				}),
+			),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const kind = await resolveBackend(pi);
@@ -1093,6 +1116,9 @@ export default function piPeer(pi: ExtensionAPI) {
 				);
 			}
 
+			// Whitespace-only counts as no body: what the recipient gets must match what the file holds.
+			const body = params.message !== undefined && params.message.trim() !== "" ? params.message : null;
+
 			const records = await scanAllSessions(pi);
 			const unknown = ids.filter((id) => !findSessionById(records, id));
 			if (unknown.length > 0) {
@@ -1111,7 +1137,7 @@ export default function piPeer(pi: ExtensionAPI) {
 				sessionId: string;
 				label: string;
 				cwd: string;
-				letterFile: string;
+				letterFile?: string;
 				state: DeliveryState | "queued";
 				reviveMessage?: string;
 			}> = [];
@@ -1134,13 +1160,15 @@ export default function piPeer(pi: ExtensionAPI) {
 			// Letters exist before any revive: a revived session must find its notice already on disk.
 			for (const id of ids) {
 				const target = findSessionById(records, id)!;
-				const letterFile = await post(id, params.message, { from, headline: params.headline });
+				const letterFile = await post(id, body, { from, headline: params.headline });
 				addContact(self, id);
 				deliveries.push({
 					sessionId: id,
 					label: target.name ?? id,
 					cwd: target.cwd || ctx.cwd,
-					letterFile,
+					// A bodyless letter is filed by the recipient's poll and holds nothing to look at, so
+					// the sender is not given a path that means nothing to it.
+					...(body === null ? {} : { letterFile }),
 					state: liveness.get(id) ? "alive" : "queued",
 				});
 			}
@@ -1171,13 +1199,14 @@ export default function piPeer(pi: ExtensionAPI) {
 			// or had to be started first, and which carrier it lives in, are implementation details: exposing
 			// them invites the caller to reason about a lifecycle it does not control.
 			const who = (d: (typeof deliveries)[number]) => (d.label === d.sessionId ? d.sessionId : `${d.label} (${d.sessionId})`);
-			const line = (d: (typeof deliveries)[number]): string => `sent → ${who(d)} — letter file: ${d.letterFile}`;
+			const line = (d: (typeof deliveries)[number]): string =>
+				`sent → ${who(d)}${d.letterFile ? ` — letter file: ${d.letterFile}` : " — headline-only, no letter file"}`;
 			const failed = (d: (typeof deliveries)[number]): string =>
 				`${who(d)} — the letter was delivered, but the peer could not be started: ${d.reviveMessage}`;
 			const summary = deliveries.map((d) => ({
 				label: d.label,
 				sessionId: d.sessionId,
-				letterFile: d.letterFile,
+				...(d.letterFile ? { letterFile: d.letterFile } : {}),
 				...(d.reviveMessage ? { reviveMessage: d.reviveMessage } : {}),
 			}));
 			const text = deliveries.map((d) => (d.state === "revive_failed" ? failed(d) : line(d))).join("\n");

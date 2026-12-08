@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.3.0] - 2026-12-08
+
+- A letter can now go without a body: omit `message` and the headline is the entire letter. The recipient is told there is nothing to read, and its poll files the letter into `archive/` by itself — a letter with a body still waits for its reader to move it, so the archive keeps meaning "this entered a context".
+- The notice for a letter with a body now names the archive directory instead of spelling out the `mv` command.
+
 ## [3.2.3] - 2026-12-04
 
 - Render tmux state slots in the window status bar in current pane order. Each slot disappears when its Pi exits, and window names keep their own text.

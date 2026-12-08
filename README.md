@@ -30,7 +30,7 @@ set -g pane-border-status top
 
 - **`peer_spawn(task, context?)`** — launch an equal peer in its own terminal (a console window, a tmux window, or a Herdr tab, matching where you run). `task` is delivered as the peer's first user message; `context` is `fork:<sessionId>` (inherit that session's full history, nothing else), `handoff:<text>` (your own text, prepended to the task), or omitted. There is no name, model or role parameter: the peer starts unnamed and runs on pi's default model.
 - **`peer_list(contact?, page?)`** — list sessions with their contact counts, cwd and sessionId, newest first, 15 per page. Filter by contact (`"self"` = the sessions you have spawned or exchanged letters with; any sessionId = who that session communicated with).
-- **`peer_send_letter(to, headline, message)`** — deliver a letter to one or more pi sessions' mailboxes, peers and human-started alike. `to` is a list: every id must already exist on disk, or the whole call is rejected and nothing is sent — so one letter can reach several sessions that all need it, without repeating the call. `headline` is the only text injected into the recipient — the body is not — so it has to let them triage the letter alone; the recipient reads the body from the letter file and then moves it into the mailbox's `archive/`, so the inbox stays clean and the letter is kept. Dead recipients are revived automatically, in parallel.
+- **`peer_send_letter(to, headline, message?)`** — deliver a letter to one or more pi sessions' mailboxes, peers and human-started alike. `to` is a list: every id must already exist on disk, or the whole call is rejected and nothing is sent — so one letter can reach several sessions that all need it, without repeating the call. `headline` is the only text injected into the recipient — the body is not — so it has to let them triage the letter alone; the recipient reads the body from the letter file and then moves it into the mailbox's `archive/`, so the inbox stays clean and the letter is kept. Omit `message` and the letter is the headline alone: the recipient is told there is nothing to read, and its poll files the letter into `archive/` by itself. Dead recipients are revived automatically, in parallel.
 - **`peer_name(name?)`** — read or set a session's own name. Omit the argument to read the name as it exists on disk (the last `session_info` entry — the same value every external reader sees); pass a name to set it, effective immediately. The tool never touches another session: renaming another peer goes through a letter, so the peer also learns why its name changed.
 
 ## Nothing is assigned from outside
@@ -47,7 +47,7 @@ Consequences worth knowing:
 ## Data layout
 
 - `<agent dir>/peer/registry/<sessionId>/contacts.txt` — append-only contact log, one sessionId per line (both directions, written by whoever spawned or mailed).
-- `<agent dir>/peer/letters/<sessionId>/` — the session's mailbox (`pending-*.md` letters awaiting announcement, later the same name without the prefix); `archive/` inside it keeps the letters that session has read, since reading moves the letter rather than deleting it.
+- `<agent dir>/peer/letters/<sessionId>/` — the session's mailbox (`pending-*.md` letters awaiting announcement, later the same name without the prefix); `archive/` inside it keeps the letters that session has read, since reading moves the letter rather than deleting it. A letter with no body is filed there by the poll as soon as it is announced — its headline was already the whole message.
 
 ## Compatibility
 
