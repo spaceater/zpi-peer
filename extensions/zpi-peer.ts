@@ -1068,30 +1068,18 @@ export default function piPeer(pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "peer_send_letter",
 		label: "Send letter",
-		description:
-			`Deliver a letter to one or more pi sessions' mailboxes (peers and human-started alike). Dead recipients are revived automatically, so one call can block up to ~${REVIVE_TIMEOUT_MS / 1000}s. ${SKILL_GATE}`,
-		promptGuidelines: [
-			"peer_send_letter: address only the sessions that need the letter — each recipient costs one LLM turn.",
-			"peer_send_letter: omit message only when the headline already says everything; a bodyless letter costs the recipient the same turn.",
-		],
+		description: `Mail existing pi sessions. Each recipient costs a turn. ${SKILL_GATE}`,
 		parameters: Type.Object({
-			to: Type.Array(
-				Type.String({ description: "One recipient: the exact lowercase 36-character UUID as peer_list prints it" }),
-				{
-					minItems: 1,
-					description: `Recipient sessionIds — every one must exist on disk, or the whole call is rejected and nothing is sent (max ${MAX_RECIPIENTS}); duplicates are collapsed`,
-				},
-			),
-			headline: Type.String({
-				description:
-					"The only text the recipient sees before opening the letter: who you are (name/sessionId), what it is about, whether a reply is wanted. With no message body it is the entire letter, so it must carry the whole content itself",
+			to: Type.Array(Type.String(), {
+				minItems: 1,
+				description: `Up to ${MAX_RECIPIENTS} distinct session IDs from peer_list. Unknown ID rejects all.`,
 			}),
-			message: Type.Optional(
-				Type.String({
-					description:
-						"Letter body; may be long — say where to reply. Omit it (or pass an empty string) for a bodyless letter: the headline is then the whole message, the recipient has nothing to read, and the letter is filed into its archive automatically",
-				}),
-			),
+			headline: Type.String({
+				description: "Shown before the body. Identify sender, topic, and whether to reply.",
+			}),
+			message: Type.Optional(Type.String({
+				description: "Include reply destination if needed. Omit when headline suffices.",
+			})),
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const kind = await resolveBackend(pi);

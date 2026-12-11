@@ -30,7 +30,7 @@ The three briefs below are examples of what you can put into the task content to
 ### `context`
 - omit — empty context; cheapest; the default for a self-contained task.
 - `fork:<sessionId>` — inherit that session's full history, and nothing else comes along with it; only when the peer truly needs everything you know (expensive).
-- `handoff:<text>` — you write exactly what the peer needs; best token/value ratio for a large context. To pass on your own context, write the handoff yourself — do NOT reuse your /compact summary: it is a self-continuation artifact and is stale by everything that happened after it.
+- `handoff:<text>` — you write exactly what the peer needs; best token/value ratio for a large context. You may read related skills before this writing. To pass on your own context, write the handoff yourself — do NOT reuse your /compact summary: it is a self-continuation artifact and is stale by everything that happened after it.
 
 ## `peer_send_letter(to, headline, message?)`
 `to` takes one or more recipient sessionIds. Send to the sessions that actually need the letter — each recipient costs one LLM turn, so do not fan out casually — but a wide send is legitimate when the same letter genuinely concerns all of them, and listing them in one call is how a broadcast is sent.
