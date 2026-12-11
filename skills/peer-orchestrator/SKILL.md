@@ -10,12 +10,15 @@ Work directly by default; spawn a peer only when the user asked for parallel/ind
 
 # The four tools
 
-## `peer_spawn(task, context?)`
+## `peer_spawn(cwd, task, context?)`
+
 Creates a peer in its own terminal — a new console window, a new tmux window, or a new Herdr tab, whichever matches where you run — blocks until it is verifiably up (up to ~20s), and returns its sessionId. The peer is unnamed — only it can name itself — and it receives `task` as its first message, so it starts working as soon as it boots. Use `peer_send_letter` for everything after that.
+
+`cwd` is required: pass an existing directory, absolute or relative to your current session (`.` to stay here); an invalid `cwd` is rejected.
 
 The returned sessionId becomes addressable only once the peer persists its session file — pi writes that file when the peer submits its first message, not at boot. A peer killed before then leaves no session behind: mail to that sid is rejected as `unknown_session`, and resume reports not found. The peer runs on pi's own default model — neither your model nor one you name is propagated, so its model is fixed by its own configuration, never by the spawner. An unnamed peer shows as "—" in `peer_list` and its letters leave from a bare sessionId; that is expected, never a failed spawn.
 
-A spawn that fails returns an error, never a sessionId: the pane is closed, the registry entry is removed, and any session file the attempt had already persisted is deleted — nothing is left behind to revive or to find in `peer_list`. Either way the call blocks up to ~20s before returning, so a failed spawn costs the same wall-clock as a slow successful one.
+A spawn that fails returns an error, never a sessionId: the pane is closed, the registry entry is removed, and any session file the attempt had already persisted is deleted — nothing is left behind to revive or to find in `peer_list`. A boot failure can take up to ~20s.
 
 ### `task`
 The task is the peer's entire brief, everything the peer knows about the mission get included here (plus whatever `context` puts ahead of it), so anything you leave unsaid is a decision you handed to the peer.

@@ -241,51 +241,43 @@ function piLauncher(): string[] {
 	return [process.execPath];
 }
 
-function buildCommand(opts: { args: string[]; firstMessage?: string }): string {
-	const msg = opts.firstMessage;
-	const positional = msg === undefined || msg === "" ? "" : ` -- ${shq(/^[-@]/.test(msg) ? ` ${msg}` : msg)}`;
-	return `${[...piLauncher(), ...opts.args].map(shq).join(" ")}${positional}`;
+type LaunchCommand = { argv: string[]; env?: Record<string, string> };
+
+function platformCommand(spec: LaunchSpec): LaunchCommand {
+	const msg = spec.firstMessage;
+	const argv = [...piLauncher(), ...spec.args];
+	if (msg) argv.push("--", /^[-@]/.test(msg) ? ` ${msg}` : msg);
+	if (!WIN) {
+		return { argv: ["/bin/sh", "-c", `cd "$1" && shift && ${ENV_SPAWNED}=1 exec "$@"`, "zpi-peer", spec.cwd, ...argv] };
+	}
+	// Only the fixed PowerShell invocation crosses cmd/PTY parsing. Paths and the brief are data.
+	const script = [
+		"$ErrorActionPreference = 'Stop'",
+		"$p = ConvertFrom-Json -InputObject $env:ZPI_PEER_LAUNCH",
+		"Remove-Item Env:ZPI_PEER_LAUNCH",
+		"Set-Location -LiteralPath $p.cwd",
+		`$env:${ENV_SPAWNED} = '1'`,
+		"$exe = $p.exe; $launchArgs = @($p.args); & $exe @launchArgs; exit $LASTEXITCODE",
+	].join("; ");
+	return {
+		argv: ["powershell.exe", "-NoLogo", "-NoProfile", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")],
+		env: { ZPI_PEER_LAUNCH: JSON.stringify({ cwd: spec.cwd, exe: argv[0], args: argv.slice(1) }) },
+	};
 }
 
-// Windows has no shell in the way here: `start` takes the program and its arguments as separate tokens,
-// and nothing but fixed ASCII ever travels this way (the brief goes through the mailbox instead).
-function buildWinArgv(opts: { args: string[]; firstMessage?: string }): { exe: string; args: string[] } {
-	const [exe, ...prefix] = piLauncher();
-	const msg = opts.firstMessage;
-	const positional = msg === undefined || msg === "" ? [] : ["--", /^[-@]/.test(msg) ? ` ${msg}` : msg];
-	return { exe, args: [...prefix, ...opts.args, ...positional] };
-}
-
-function buildWinCommandLine(opts: { args: string[]; firstMessage?: string }): string {
-	const { exe, args } = buildWinArgv(opts);
-	// Anything with a space or a cmd metacharacter gets quotes; the brief is validated against embedded
-	// quotes beforehand, so this cannot produce a token cmd mis-parses.
-	const quote = (token: string) => (/[\s&|<>^()]/.test(token) ? `"${token}"` : token);
-	return [exe, ...args].map(quote).join(" ");
-}
-
-// Marks the window as opened by this extension, so that pi may put its own name on it.
-function withIdentity(cmdStr: string): string {
-	return `${ENV_SPAWNED}=1 exec ${cmdStr}`;
-}
-
-const TERMINALS: Array<{ bin: string; args: (o: { title: string; cwd: string; cmd: string }) => string[] }> = [
-	{ bin: "kitty", args: ({ title, cwd, cmd }) => ["--title", title, "--directory", cwd, "sh", "-c", cmd] },
-	{ bin: "wezterm", args: ({ cwd, cmd }) => ["start", "--cwd", cwd, "--", "sh", "-c", cmd] },
-	{ bin: "alacritty", args: ({ title, cwd, cmd }) => ["--title", title, "--working-directory", cwd, "-e", "sh", "-c", cmd] },
-	{ bin: "foot", args: ({ title, cwd, cmd }) => ["--title", title, "--working-directory", cwd, "sh", "-c", cmd] },
-	// Konsole renders its tab title (which is what its window caption shows) from a format string whose
-	// default `%d : %n` never reads the program's OSC title; `%w` is that title. Overriding it per launch
-	// leaves the user's profiles untouched.
-	{ bin: "konsole", args: ({ title, cwd, cmd }) => ["-p", "LocalTabTitleFormat=%w", "--title", title, "--workdir", cwd, "-e", "sh", "-c", cmd] },
-	{ bin: "gnome-terminal", args: ({ title, cwd, cmd }) => ["--title", title, "--working-directory", cwd, "--", "sh", "-c", cmd] },
-	{ bin: "xfce4-terminal", args: ({ title, cwd, cmd }) => ["--title", title, "--working-directory", cwd, "-x", "sh", "-c", cmd] },
-	// No working-directory flag: the shell changes directory itself.
-	{ bin: "x-terminal-emulator", args: ({ title, cwd, cmd }) => ["-T", title, "-e", "sh", "-c", `cd ${shq(cwd)} && ${cmd}`] },
-	{ bin: "xterm", args: ({ title, cwd, cmd }) => ["-T", title, "-e", "sh", "-c", `cd ${shq(cwd)} && ${cmd}`] },
+const TERMINALS: Array<{ bin: string; prefix: string[] }> = [
+	{ bin: "kitty", prefix: ["--title", "pi"] },
+	{ bin: "wezterm", prefix: ["start", "--"] },
+	{ bin: "alacritty", prefix: ["--title", "pi", "-e"] },
+	{ bin: "foot", prefix: ["--title", "pi"] },
+	{ bin: "konsole", prefix: ["-p", "LocalTabTitleFormat=%w", "--title", "pi", "-e"] },
+	{ bin: "gnome-terminal", prefix: ["--title", "pi", "--"] },
+	{ bin: "xfce4-terminal", prefix: ["--title", "pi", "-x"] },
+	{ bin: "x-terminal-emulator", prefix: ["-T", "pi", "-e"] },
+	{ bin: "xterm", prefix: ["-T", "pi", "-e"] },
 ];
 
-function findTerminal(): { bin: string; path: string; args: (o: { title: string; cwd: string; cmd: string }) => string[] } | null {
+function findTerminal(): { bin: string; path: string; prefix: string[] } | null {
 	const dirs = (process.env.PATH || "").split(":").filter(Boolean);
 	for (const term of TERMINALS) {
 		for (const dir of dirs) {
@@ -318,10 +310,11 @@ async function launchInBackend(
 	spec: LaunchSpec,
 	signal?: AbortSignal,
 ): Promise<{ ok: true; launch: Launch } | { ok: false; message: string }> {
-	const cmd = withIdentity(buildCommand({ args: spec.args, firstMessage: spec.firstMessage }));
+	const command = platformCommand(spec);
+	const envEntries = Object.entries(command.env ?? {}).map(([key, value]) => `${key}=${value}`);
 	try {
 		if (kind === "tmux") {
-			const r = await pi.exec("tmux", ["new-window", "-d", "-P", "-F", "#{pane_id}", "-c", spec.cwd, cmd], { signal });
+			const r = await pi.exec("tmux", ["new-window", "-d", "-P", "-F", "#{pane_id}", ...envEntries.flatMap((entry) => ["-e", entry]), ...command.argv], { signal });
 			if (r.code !== 0) return { ok: false, message: (r.stderr || r.stdout).trim() || `tmux exited ${r.code}` };
 			const pane = r.stdout.trim().split("\n").pop() ?? "";
 			return {
@@ -340,12 +333,11 @@ async function launchInBackend(
 			const current = JSON.parse(await herdrExec(pi, ["pane", "current", "--current"], signal, 2000));
 			const workspace = current.result?.pane?.workspace_id;
 			if (!workspace) throw new Error("Herdr did not resolve the caller's workspace");
-			// POSIX: arbitrary multiline task text travels out of band through an env var, so only a fixed
-			// command goes through the PTY. Windows: the brief already rides in the mailbox, so the command is
-			// plain ASCII and Herdr's own env channel carries the spawn marker instead of a shell prefix.
+			// Keep arbitrary POSIX argv out of the interactive pane's input stream.
+			const tabEnv = WIN ? envEntries : [`ZPI_PEER_LAUNCH=unset ZPI_PEER_LAUNCH; exec ${command.argv.map(shq).join(" ")}`];
 			const created = JSON.parse(
-				await herdrExec(pi, ["tab", "create", "--workspace", workspace, "--cwd", spec.cwd, "--no-focus",
-					"--env", WIN ? `${ENV_SPAWNED}=1` : `ZPI_PEER_LAUNCH=unset ZPI_PEER_LAUNCH; ${cmd}`], signal),
+				await herdrExec(pi, ["tab", "create", "--workspace", workspace, "--no-focus",
+					...tabEnv.flatMap((entry) => ["--env", entry])], signal),
 			);
 			const pane = created.result?.root_pane?.pane_id;
 			if (!pane) throw new Error("Herdr did not return the new tab's root pane");
@@ -357,7 +349,7 @@ async function launchInBackend(
 			try {
 				await herdrExec(
 					pi,
-					["pane", "run", pane, WIN ? buildWinCommandLine({ args: spec.args, firstMessage: spec.firstMessage }) : 'exec /bin/sh -c "$ZPI_PEER_LAUNCH"'],
+					["pane", "run", pane, WIN ? command.argv.join(" ") : 'exec /bin/sh -c "$ZPI_PEER_LAUNCH"'],
 					signal,
 				);
 			} catch (e) {
@@ -370,15 +362,13 @@ async function launchInBackend(
 			// Node cannot ask for CREATE_NEW_CONSOLE, so a console app would inherit this process's console
 			// and wreck the TUI; `start` is the only way to give it a window of its own. /WAIT keeps the
 			// intermediate cmd alive for the window's whole life, which is what makes the pid below killable.
-			const { exe, args: argv } = buildWinArgv({ args: spec.args, firstMessage: spec.firstMessage });
 			const child = spawn(
 				process.env.ComSpec || "cmd.exe",
-				["/d", "/c", "start", "", "/wait", "/D", spec.cwd, exe, ...argv],
+				["/d", "/c", "start", "", "/wait", ...command.argv],
 				{
 					detached: true,
 					stdio: "ignore",
-					cwd: spec.cwd,
-					env: { ...process.env, [ENV_SPAWNED]: "1" },
+					env: { ...process.env, ...command.env },
 				},
 			);
 			child.on("error", () => {});
@@ -406,10 +396,9 @@ async function launchInBackend(
 				message: `no terminal emulator found in PATH (tried ${TERMINALS.map((t) => t.bin).join(", ")}); the console backend needs one to give the peer its own window.`,
 			};
 		}
-		const child = spawn(terminal.path, terminal.args({ title: "pi", cwd: spec.cwd, cmd }), {
+		const child = spawn(terminal.path, [...terminal.prefix, ...command.argv], {
 			detached: true,
 			stdio: "ignore",
-			cwd: spec.cwd,
 			env: process.env,
 		});
 		child.on("error", () => {});
@@ -931,6 +920,7 @@ export default function piPeer(pi: ExtensionAPI) {
 		description:
 			`Spawn an equal pi peer in its own terminal (console/tmux/Herdr, matching where this pi runs) and return its sessionId once it is up. ${SKILL_GATE} Follow up with peer_send_letter.`,
 		parameters: Type.Object({
+			cwd: Type.String({ minLength: 1, description: "Existing working directory, absolute or relative to the caller’s cwd. Use . for the same directory." }),
 			task: Type.String({ description: "The peer's entire brief; delivered at launch as its first user message" }),
 			context: Type.Optional(
 				Type.String({
@@ -941,6 +931,14 @@ export default function piPeer(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const fail = (code: string, detail: string) => errResult(code, detail);
+			if (typeof params.cwd !== "string" || !params.cwd.trim()) return fail("bad_cwd", "Pass a working directory; use . for the current one.");
+			const cwd = path.resolve(ctx.cwd, params.cwd);
+			try {
+				if (!(await fs.promises.stat(cwd)).isDirectory()) return fail("bad_cwd", `Not a directory: ${cwd}`);
+				await fs.promises.access(cwd, fs.constants.X_OK);
+			} catch (error) {
+				return fail("bad_cwd", `Cannot enter ${cwd}: ${error instanceof Error ? error.message : String(error)}`);
+			}
 
 			const kind = await resolveBackend(pi);
 
@@ -974,7 +972,7 @@ export default function piPeer(pi: ExtensionAPI) {
 			const brief = payload ? `${payload}\n\n---\n\n${params.task}` : params.task;
 			const brought = await bringUp(pi, {
 				sid,
-				cwd: ctx.cwd,
+				cwd,
 				kind,
 				args: piArgs,
 				firstMessage: brief,
