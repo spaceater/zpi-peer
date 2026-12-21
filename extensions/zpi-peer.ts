@@ -731,113 +731,8 @@ function startInboxLoop(pi: ExtensionAPI, sid: string, isIdle: () => boolean): (
 	};
 }
 
-const TMUX_STATUS_SLOTS = String.raw`#{s/^(.+)/ \1/:#{P/i:#{?pane_dead,,#{?@pi_status,[#{s/^·$/ /:@pi_status}],}}}}`;
-
-async function installWindowStatus(pi: ExtensionAPI): Promise<void> {
-	const previousSlots = TMUX_STATUS_SLOTS.replace("#{P/i:", "#{P:");
-	await Promise.all(["window-status-format", "window-status-current-format"].map(async (option) => {
-		const current = await pi.exec("tmux", ["-N", "show-options", "-gwv", option], { timeout: 1500 });
-		if (current.code !== 0) return;
-		const original = current.stdout.replace(/\r?\n$/, "");
-		let format = original.replace(previousSlots, () => TMUX_STATUS_SLOTS);
-		if (!original.includes("@pi_status")) {
-			const name = /#W|#\{window_name\}/;
-			format = name.test(original) ? original.replace(name, (match) => match + TMUX_STATUS_SLOTS) : original + TMUX_STATUS_SLOTS;
-		}
-		if (format !== original) await pi.exec("tmux", ["-N", "set-option", "-gw", option, format], { timeout: 1500 });
-	}));
-}
-
-async function migrateTmuxWindowName(pi: ExtensionAPI, pane: string): Promise<void> {
-	const result = await pi.exec("tmux", ["-N", "display-message", "-p", "-t", pane,
-		"#{window_id}\n#{@zpi-peer-slot}\n#{window_name}"], { timeout: 1500 });
-	if (result.code !== 0) return;
-	const match = /^(@\d+)\n(?:idle|blocked|working)\n([\s\S]+)\n$/.exec(result.stdout);
-	if (!match) return;
-	const [, window, name] = match;
-	const base = name.replace(/ (?:\[[ ⏸⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\])+$/, "");
-	if (!base || base === name) return;
-	// rename-window expands formats, even when the name is passed as a single argument.
-	const literal = base.replaceAll("#", "##").replace(/;$/, "\\;");
-	await pi.exec("tmux", ["-N", "rename-window", "-t", window, "--", literal], { timeout: 1500 });
-}
-
-async function claimTmuxStatus(pi: ExtensionAPI, pane: string) {
-	const instanceId = randomBytes(16).toString("hex");
-	const clear = ["@pi_status", "@pi_instance_id"].map((option) => `set-option -pqu -t ${pane} ${option}`).join(" ; ");
-	const cleanup = ["-N", "if-shell", "-F", "-t", pane, `#{==:#{@pi_instance_id},${instanceId}}`, clear];
-	// A normal shutdown sends a line after cleanup. EOF alone requests a cleanup attempt after an abrupt exit.
-	const watcher = spawn("/bin/sh", ["-c", 'IFS= read -r done || exec tmux "$@"', "zpi-status-cleanup", ...cleanup], {
-		detached: true, stdio: ["pipe", "ignore", "ignore"],
-	});
-	watcher.stdin.on("error", () => {});
-	watcher.unref();
-	try {
-		await new Promise<void>((resolve, reject) => {
-			watcher.once("error", reject);
-			watcher.once("spawn", resolve);
-		});
-		const result = await pi.exec("tmux", ["-N", "set-option", "-p", "-t", pane, "@pi_instance_id", instanceId, ";",
-			"set-option", "-pqu", "-t", pane, "@zpi-peer-slot"], { timeout: 1500 });
-		if (result.code !== 0) throw new Error("tmux status registration failed");
-	} catch (error) {
-		watcher.stdin.end();
-		throw error;
-	}
-	return {
-		pane,
-		instanceId,
-		release: async () => {
-			const result = await pi.exec("tmux", cleanup, { timeout: 1000 }).catch(() => undefined);
-			watcher.stdin.end(result?.code === 0 ? "done\n" : undefined);
-		},
-	};
-}
-
 export default function piPeer(pi: ExtensionAPI) {
 	let stopLoop: (() => void) | null = null;
-
-	const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-	const ANIM_MS = 200;
-	let statusClaim: Awaited<ReturnType<typeof claimTmuxStatus>> | undefined;
-	let lastStatus: string | undefined;
-	let statusWrites = Promise.resolve();
-	let runActive = false;
-	let blockedActive = false;
-	let animTimer: ReturnType<typeof setInterval> | null = null;
-
-	const publishStatus = (): Promise<void> => {
-		const claim = statusClaim;
-		if (!claim) return Promise.resolve();
-		statusWrites = statusWrites.then(async () => {
-			if (statusClaim !== claim) return;
-			const { pane, instanceId } = claim;
-			const frame = Math.floor(Date.now() / ANIM_MS) % SPINNER.length;
-			const icon = blockedActive ? "⏸" : runActive || compactionActive ? SPINNER[frame] : "·";
-			if (lastStatus === icon) return;
-			const result = await pi.exec("tmux", ["-N", "if-shell", "-F", "-t", pane, `#{==:#{@pi_instance_id},${instanceId}}`,
-				`set-option -p -t ${pane} @pi_status '${icon}'`], { timeout: 1000 });
-			if (result.code === 0) lastStatus = icon;
-		}).catch(() => {});
-		return statusWrites;
-	};
-
-	const stopAnimation = () => {
-		if (animTimer) clearInterval(animTimer);
-		animTimer = null;
-	};
-
-	const refreshStatus = async (): Promise<void> => {
-		if (statusClaim && !blockedActive && (runActive || compactionActive)) {
-			if (!animTimer) {
-				animTimer = setInterval(() => void publishStatus(), ANIM_MS);
-				animTimer.unref?.();
-			}
-		} else {
-			stopAnimation();
-		}
-		await publishStatus();
-	};
 
 	// Pi owns the terminal title: it writes `π - <session name> - <cwd>` over OSC and refreshes it when the
 	// session is renamed, which every emulator maps to its window title. Writing our own title here would
@@ -856,7 +751,7 @@ export default function piPeer(pi: ExtensionAPI) {
 
 	pi.on("session_start", async (_event, ctx) => {
 		const sid = ctx.sessionManager.getSessionId();
-		const kind = await resolveBackend(pi);
+		await resolveBackend(pi);
 		compactionActive = false;
 		// The kernel-level name is this session's whole identity: it needs no cooperation from tmux or Herdr,
 		// so a peer in one carrier sees a peer in another. Failure is reported, never hidden — a session with
@@ -867,52 +762,21 @@ export default function piPeer(pi: ExtensionAPI) {
 				"warning",
 			);
 		}
-		runActive = false;
-		blockedActive = false;
-		lastStatus = undefined;
-		const pane = process.env.TMUX_PANE;
-		if (ctx.mode === "tui" && kind === "tmux" && pane && /^%\d+$/.test(pane)) {
-			try {
-				await migrateTmuxWindowName(pi, pane).catch(() => {});
-				statusClaim = await claimTmuxStatus(pi, pane);
-				await installWindowStatus(pi).catch(() => {});
-				await refreshStatus();
-			} catch {}
-		}
 		await showName(ctx.sessionManager.getSessionName());
 		stopLoop?.();
 		stopLoop = startInboxLoop(pi, sid, () => ctx.isIdle());
 	});
 
 	// pi rejects every prompt submission while compaction runs, and that rejection is not observable through
-	// sendUserMessage — so the inbox tick must not send at all during this window. It is also a working state.
+	// sendUserMessage — so the inbox tick must not send at all during this window.
 	pi.on("session_before_compact", async () => {
 		compactionActive = true;
-		await refreshStatus();
 	});
 	const compactionOver = async () => {
 		compactionActive = false;
-		await refreshStatus();
 	};
 	pi.on("session_compact", compactionOver);
 	pi.on("session_compact_failed", compactionOver);
-
-	pi.on("before_agent_start", async () => {
-		runActive = true;
-		await refreshStatus();
-	});
-	pi.on("agent_settled", async () => {
-		runActive = false;
-		await refreshStatus();
-	});
-	pi.on("ui_prompt_start", async () => {
-		blockedActive = true;
-		await refreshStatus();
-	});
-	pi.on("ui_prompt_end", async () => {
-		blockedActive = false;
-		await refreshStatus();
-	});
 
 	pi.registerTool({
 		name: "peer_spawn",
@@ -1055,11 +919,6 @@ export default function piPeer(pi: ExtensionAPI) {
 	pi.on("session_shutdown", async () => {
 		stopLoop?.();
 		stopLoop = null;
-		stopAnimation();
-		const claim = statusClaim;
-		statusClaim = undefined;
-		await statusWrites;
-		await claim?.release();
 		unpublishConsole();
 	});
 
